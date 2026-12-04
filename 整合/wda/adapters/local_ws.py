@@ -362,21 +362,6 @@ def _get_pref(key: str, default: str = "") -> str:
     return default
 
 
-def _ds_bot_root() -> Path:
-    """DS-Bot 仓库根。壳进程可以用 WDA_SHELL_DIR 指到别的检出。"""
-    override = os.environ.get("WDA_SHELL_DIR", "").strip()
-    if override:
-        return Path(override)
-    return Path(__file__).resolve().parents[3] / "DS-Bot"
-
-
-def _shell_file(kind: str) -> Path | None:
-    root = _ds_bot_root()
-    path = (root / "app" / "ui" / "kernel-shell.html" if kind == "html"
-            else root / "ds-bot" / "src" / "client" / "agentteam-bridge.js")
-    return path if path.is_file() else None
-
-
 class LocalWSAdapter(MessageAdapter):
     name = "local"
 
@@ -450,10 +435,11 @@ class LocalWSAdapter(MessageAdapter):
         async def index(query: dict) -> Response:
             from ..webapp import _shell_dist_root
 
+            no_store = [("cache-control", "no-store, must-revalidate")]
             dist = _shell_dist_root()
             page = dist / "index.html" if dist is not None else None
             if page is not None and page.is_file():
-                return Response.file(page, content_type="text/html; charset=utf-8")
+                return Response.file(page, content_type="text/html; charset=utf-8", headers=no_store)
             html = WEB_DIR / "index.html"
             if not html.exists():
                 return Response.html(
@@ -475,7 +461,24 @@ class LocalWSAdapter(MessageAdapter):
                 return Response.error(404, "AgentTeam 数据层脚本不在")
             return Response.file(script, content_type="text/javascript; charset=utf-8")
 
-        # ---------------------------------------------------- 头像
+        @app.get("/docs")
+        async def docs(query: dict) -> Response:
+            """内置使用手册。顶栏「文档」按钮打开这里。
+
+            开发态从项目根目录读；打包后 exe 旁边的 文档/ 优先，
+            其次回落到包内资源。缺失时明确说路径，不返回空白页。
+            """
+            for base in (ROOT, BUNDLE_ROOT):
+                f = base / "文档" / "使用手册.html"
+                if f.is_file():
+                    return Response.file(
+                        f,
+                        content_type="text/html; charset=utf-8",
+                        headers=[("cache-control", "no-store, must-revalidate")],
+                    )
+            return Response.html(
+                "<h1>使用手册缺失</h1><p>文档/使用手册.html 不存在。</p>", status=404
+            )
 
         @app.get("/avatar.svg")
         async def avatar(query: dict) -> Response:
@@ -576,7 +579,6 @@ class LocalWSAdapter(MessageAdapter):
                     "shared": st.shared,
                     "references": len(st.references),
                     "tasks": len(st.task_ids),
-                    "employee_id": st.employee_id,
                 })
             return Response.json({
                 "ok": True,
@@ -584,6 +586,67 @@ class LocalWSAdapter(MessageAdapter):
                 "active": active_state.session_id,
                 "active_key": active_state.key,
             })
+
+        @app.get("/api/import/scan")
+        async def get_import_scan(query: dict) -> Response:
+            """扫描本机其他 Agent 的可导入数据（会话/记忆/技能）。"""
+            denied = _require_local(query)
+            if denied is not None:
+                return denied
+            try:
+                from ..importer import scan as _scan
+
+                data = await asyncio.to_thread(_scan)
+                return Response.json(data)
+            except Exception as exc:  # noqa: BLE001
+                log.error("导入扫描失败：%s", exc, exc_info=True)
+                return Response.error(500, f"导入扫描失败：{type(exc).__name__}: {exc}"[:200])
+
+        @app.post("/api/import/run")
+        async def post_import_run(query: dict, body: dict) -> Response:
+            """执行导入。body: {source, sessions, memory, skills}。"""
+            denied = _require_local(query)
+            if denied is not None:
+                return denied
+            body = body or {}
+            source = str(body.get("source") or "").strip()
+            if not source:
+                return Response.error(400, "先指定来源。")
+            try:
+                from ..importer import import_from as _import
+
+                result = await asyncio.to_thread(
+                    _import,
+                    source,
+                    sessions=bool(body.get("sessions")),
+                    memory=bool(body.get("memory")),
+                    skills=bool(body.get("skills")),
+                )
+                return Response.json(result, status=(200 if result.get("ok") else 400))
+            except Exception as exc:  # noqa: BLE001
+                log.error("导入执行失败：%s", exc, exc_info=True)
+                return Response.error(500, f"导入失败：{type(exc).__name__}: {exc}"[:200])
+
+        @app.post("/api/confirm/explain")
+        async def post_confirm_explain(query: dict, body: dict) -> Response:
+            """审批卡上的「解释一下」：用大白话说明这条命令要干什么。
+
+            不是逐词翻译命令行，而是说清「目的 / 动到什么 / 该不该执行」。
+            模型不可用时回落内置解释表，不允许前端出现「点了没反应」。
+            """
+            from ..explain import explain_command as _explain
+
+            body = body or {}
+            command = str(body.get("command") or "").strip()
+            action = str(body.get("action") or "").strip()
+            note = str(body.get("description") or "").strip()
+            text = command or action
+            if not text:
+                return Response.json(
+                    {"ok": False, "detail": "没有拿到要解释的命令。"}, status=400
+                )
+            answer = await _explain(text, note=note)
+            return Response.json({"ok": True, "text": answer})
 
         @app.post("/api/sessions/clear")
         async def post_sessions_clear(query: dict, body: dict) -> Response:
@@ -677,6 +740,29 @@ class LocalWSAdapter(MessageAdapter):
                 space = await asyncio.to_thread(get_spaces().create, title)
             except ValueError as exc:
                 return Response.error(400, str(exc))
+            return Response.json({"ok": True, "space": {
+                "slug": space.slug, "title": space.title}})
+
+        @app.post("/api/spaces/rename")
+        async def post_spaces_rename(query: dict, body: dict) -> Response:
+            """改项目名（只改标题，目录 slug 不动 —— 文件路径不会因为改名失效）。"""
+            from ..spaces import get_spaces
+
+            if not _is_local(query):
+                return Response.error(403, "只允许本机操作")
+            body = body or {}
+            slug = str(body.get("slug") or body.get("space_id") or "").strip()
+            title = str(body.get("title") or "").strip()
+            if not slug:
+                return Response.error(400, "缺少项目 slug")
+            if not title:
+                return Response.error(400, "项目名不能为空。")
+            try:
+                space = await asyncio.to_thread(get_spaces().rename, slug, title)
+            except ValueError as exc:
+                return Response.error(400, str(exc))
+            if space is None:
+                return Response.error(404, "没有这个项目")
             return Response.json({"ok": True, "space": {
                 "slug": space.slug, "title": space.title}})
 
@@ -874,6 +960,43 @@ class LocalWSAdapter(MessageAdapter):
 
             body = body or {}
             uid = _eff(str(body.get("uid") or _first(query, "uid", "me"))[:120])
+            raw_ids = body.get("session_ids")
+            if isinstance(raw_ids, list):
+                # 侧边栏「全选 / 拖选」走这一条：一次请求删一批。
+                # 逐个走和单删完全相同的 clear_session，避免两条删除路径行为漂移。
+                ids = list(dict.fromkeys(
+                    str(x).strip() for x in raw_ids if str(x).strip()
+                ))[:300]
+                if not ids:
+                    return Response.error(400, "session_ids 是空的")
+                agent = adapter._agent_ref
+                if agent is None:
+                    return Response.error(503, "Agent 还没起来")
+                manager = _sess()
+                deleted: list[str] = []
+                failed: list[dict[str, str]] = []
+                for sid in ids:
+                    selected = manager.find(sid, owner_uid=uid)
+                    if selected is None:
+                        failed.append({"id": sid, "error": "会话不存在"})
+                        continue
+                    try:
+                        await agent.clear_session(
+                            selected.key, owner_uid=uid, delete=True
+                        )
+                    except PermissionError as exc:
+                        failed.append({"id": sid, "error": str(exc)})
+                    except (ValueError, OSError) as exc:
+                        log.error("批量删除会话失败 %s：%s", sid, exc, exc_info=True)
+                        failed.append({"id": sid, "error": f"删不了：{exc}"})
+                    else:
+                        deleted.append(sid)
+                return Response.json({
+                    "ok": bool(deleted),
+                    "deleted": deleted,
+                    "failed": failed,
+                })
+
             sid = str(body.get("session_id") or body.get("id") or "").strip()
             if not sid:
                 return Response.error(400, "缺少 session_id")
@@ -1319,9 +1442,22 @@ class LocalWSAdapter(MessageAdapter):
                     # LLM 精确统计（用量浮层）：TTFT / 输出速度 / 缓存命中 ——
                     # 全部来自流式实测，非估算。
                     data["llm"] = ai.telemetry()
-                    # 左下角 Token Plan 条用：本机累计用量（不编套餐百分比）。
+                    # 左下角 Token Plan 条用：本机月度账本（跨重启），
+                    # session 保留本进程用量，别把「本次」和「本月」混了。
+                    try:
+                        from ..usage import snapshot as _usage_snapshot
+
+                        ledger = await asyncio.to_thread(_usage_snapshot)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("读取月度用量账本失败：%s", exc)
+                        ledger = {}
                     data["usage"] = {
-                        "total": int(ai.usage_total.get("total", 0)),
+                        "total": int(ledger.get("used") or 0),
+                        "session": int(ai.usage_total.get("total", 0)),
+                        "month": str(ledger.get("month") or ""),
+                        "quota": int(ledger.get("quota") or 0),
+                        "remaining": int(ledger.get("remaining") or 0),
+                        "source": "local_ledger",
                     }
                     data["stats"] = adapter._agent_ref.status()
                     # 「正在操控你的电脑」指示器的状态
@@ -1412,6 +1548,279 @@ class LocalWSAdapter(MessageAdapter):
                 log.warning("生成控制台状态失败：%s", exc)
                 data["error"] = str(exc)[:200]
             return Response.json(data)
+
+        @app.get("/health")
+        async def health(query: dict) -> Response:
+            return Response.json({
+                "ok": True,
+                "status": "ok",
+                "service": "agentteam",
+                "server_mode": ServerAuth.server_mode(),
+            })
+
+        @app.get("/ready")
+        async def ready(query: dict) -> Response:
+            """给负载均衡/容器探针用：配置能读、数据目录能写才算就绪。"""
+            from ..config import DATA_DIR, get_config
+
+            try:
+                get_config()
+                DATA_DIR.mkdir(parents=True, exist_ok=True)
+                writable = os.access(DATA_DIR, os.W_OK)
+            except Exception as exc:  # noqa: BLE001
+                return Response.json(
+                    {"ok": False, "ready": False, "detail": type(exc).__name__},
+                    status=503,
+                )
+            if not writable:
+                return Response.json(
+                    {"ok": False, "ready": False, "detail": "数据目录不可写"},
+                    status=503,
+                )
+            return Response.json({"ok": True, "ready": True})
+
+        @app.get("/api/usage")
+        async def get_usage(query: dict) -> Response:
+            """月度 token 账本。前端可以不用，企业侧/监控侧可直接读。"""
+            from ..usage import snapshot as _usage_snapshot
+
+            try:
+                data = await asyncio.to_thread(_usage_snapshot)
+                return Response.json({"ok": True, **data})
+            except Exception as exc:  # noqa: BLE001
+                return Response.error(500, f"读取用量账本失败：{type(exc).__name__}")
+
+        @app.get("/api/enterprise/whoami")
+        async def enterprise_whoami(query: dict) -> Response:
+            from ..identity import current_enterprise
+
+            ctx = current_enterprise()
+            if ctx:
+                return Response.json({"ok": True, "identity": ctx})
+            return Response.json({"ok": True, "identity": {
+                "source": "local", "role": "owner", "tenant_id": "", "user_id": "",
+            }})
+
+        @app.post("/api/enterprise/bootstrap")
+        async def enterprise_bootstrap(query: dict, body: dict) -> Response:
+            """只允许本机初始化，避免公网第一次请求就把企业建走。"""
+            if not _is_local(query):
+                return Response.error(403, "企业初始化只允许在本机执行")
+            from .. import enterprise
+
+            try:
+                created = enterprise.bootstrap(
+                    str(body.get("tenant_name") or "默认企业"),
+                    str(body.get("email") or "admin@local"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                return Response.error(500, f"初始化失败：{type(exc).__name__}")
+            if created is None:
+                return Response.error(409, "企业已初始化；请用已有管理员 Key 操作")
+            return Response.json({"ok": True, **created,
+                                  "note": "API Key 只显示这一次，请立即保存"})
+
+        def _enterprise_actor() -> tuple[dict[str, Any] | None, Response | None]:
+            from ..identity import current_enterprise
+
+            ctx = current_enterprise()
+            if ctx:
+                return ctx, None
+            # 走到这里说明已经通过浏览器登录（MiniApp.auth）或是本机桌面；
+            # 企业接口不再要求二次登录，但租户范围仍由 API Key 上下文决定。
+            return {"role": "owner", "tenant_id": "", "user_id": "", "source": "local"}, None
+
+        def _enterprise_tenant(ctx: dict[str, Any], requested: str = "") -> str:
+            if ctx.get("tenant_id"):
+                return str(ctx["tenant_id"])
+            return str(requested or "").strip()
+
+        @app.get("/api/enterprise/tenants")
+        async def enterprise_tenants(query: dict) -> Response:
+            from .. import enterprise
+
+            ctx, error = _enterprise_actor()
+            if error:
+                return error
+            if ctx.get("role") not in ("admin", "owner"):
+                return Response.error(403, "需要管理员权限")
+            return Response.json({"ok": True, "items": enterprise.list_tenants()})
+
+        @app.post("/api/enterprise/tenants")
+        async def enterprise_create_tenant(query: dict, body: dict) -> Response:
+            from .. import enterprise
+
+            ctx, error = _enterprise_actor()
+            if error:
+                return error
+            if ctx.get("role") not in ("admin", "owner"):
+                return Response.error(403, "需要管理员权限")
+            try:
+                item = enterprise.create_tenant(str(body.get("name") or ""), actor=ctx)
+            except Exception as exc:  # noqa: BLE001
+                return Response.error(400, str(exc))
+            return Response.json({"ok": True, "item": item})
+
+        @app.get("/api/enterprise/users")
+        async def enterprise_users(query: dict) -> Response:
+            from .. import enterprise
+
+            ctx, error = _enterprise_actor()
+            if error:
+                return error
+            if ctx.get("role") not in ("admin", "owner"):
+                return Response.error(403, "需要管理员权限")
+            tenant = _enterprise_tenant(ctx, _first(query, "tenant_id", ""))
+            if not tenant:
+                return Response.error(400, "缺少 tenant_id")
+            return Response.json({"ok": True, "items": enterprise.list_users(tenant)})
+
+        @app.post("/api/enterprise/users")
+        async def enterprise_create_user(query: dict, body: dict) -> Response:
+            from .. import enterprise
+
+            ctx, error = _enterprise_actor()
+            if error:
+                return error
+            if ctx.get("role") not in ("admin", "owner"):
+                return Response.error(403, "需要管理员权限")
+            tenant = _enterprise_tenant(ctx, str(body.get("tenant_id") or ""))
+            if not tenant:
+                return Response.error(400, "缺少 tenant_id")
+            try:
+                item = enterprise.create_user(
+                    tenant, str(body.get("email") or ""),
+                    str(body.get("name") or ""), str(body.get("role") or "member"), actor=ctx,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return Response.error(400, str(exc))
+            return Response.json({"ok": True, "item": item})
+
+        @app.get("/api/enterprise/keys")
+        async def enterprise_keys(query: dict) -> Response:
+            from .. import enterprise
+
+            ctx, error = _enterprise_actor()
+            if error:
+                return error
+            if ctx.get("role") not in ("admin", "owner"):
+                return Response.error(403, "需要管理员权限")
+            tenant = _enterprise_tenant(ctx, _first(query, "tenant_id", ""))
+            if not tenant:
+                return Response.error(400, "缺少 tenant_id")
+            return Response.json({"ok": True, "items": enterprise.list_keys(tenant)})
+
+        @app.post("/api/enterprise/keys")
+        async def enterprise_create_key(query: dict, body: dict) -> Response:
+            from .. import enterprise
+
+            ctx, error = _enterprise_actor()
+            if error:
+                return error
+            if ctx.get("role") not in ("admin", "owner"):
+                return Response.error(403, "需要管理员权限")
+            tenant = _enterprise_tenant(ctx, str(body.get("tenant_id") or ""))
+            if not tenant:
+                return Response.error(400, "缺少 tenant_id")
+            try:
+                raw, item = enterprise.create_key(
+                    tenant, str(body.get("user_id") or ""),
+                    label=str(body.get("label") or ""),
+                    monthly_tokens=int(body.get("monthly_tokens") or 0),
+                    role=str(body.get("role") or ""), actor=ctx,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return Response.error(400, str(exc))
+            return Response.json({"ok": True, "item": item, "api_key": raw,
+                                  "note": "API Key 只显示这一次，请立即保存"})
+
+        @app.post("/api/enterprise/keys/revoke")
+        async def enterprise_revoke_key(query: dict, body: dict) -> Response:
+            from .. import enterprise
+
+            ctx, error = _enterprise_actor()
+            if error:
+                return error
+            if ctx.get("role") not in ("admin", "owner"):
+                return Response.error(403, "需要管理员权限")
+            tenant = _enterprise_tenant(ctx, str(body.get("tenant_id") or ""))
+            key_id = str(body.get("key_id") or "")
+            if not tenant or not key_id:
+                return Response.error(400, "缺少 tenant_id 或 key_id")
+            ok = enterprise.revoke_key(key_id, tenant, actor=ctx)
+            return Response.json({"ok": ok}) if ok else Response.error(404, "没有这个 Key")
+
+        @app.get("/api/enterprise/usage")
+        async def enterprise_usage(query: dict) -> Response:
+            from .. import enterprise
+
+            ctx, error = _enterprise_actor()
+            if error:
+                return error
+            tenant = _enterprise_tenant(ctx, _first(query, "tenant_id", ""))
+            if not tenant:
+                return Response.error(400, "缺少 tenant_id")
+            user_id = _first(query, "user_id", "")
+            if ctx.get("role") not in ("admin", "owner"):
+                user_id = str(ctx.get("user_id") or "")
+            data = enterprise.usage_summary(
+                tenant, month=_first(query, "month", ""), user_id=user_id,
+                key_id=_first(query, "key_id", ""),
+            )
+            return Response.json({"ok": True, **data})
+
+        @app.get("/api/enterprise/audit")
+        async def enterprise_audit(query: dict) -> Response:
+            from .. import enterprise
+
+            ctx, error = _enterprise_actor()
+            if error:
+                return error
+            if ctx.get("role") not in ("admin", "owner"):
+                return Response.error(403, "需要管理员权限")
+            tenant = _enterprise_tenant(ctx, _first(query, "tenant_id", ""))
+            if not tenant:
+                return Response.error(400, "缺少 tenant_id")
+            return Response.json({"ok": True, "items": enterprise.list_audit(
+                tenant, limit=int(_first(query, "limit", "200") or 200))})
+
+        @app.post("/api/enterprise/billing/import")
+        async def enterprise_billing_import(query: dict, body: dict) -> Response:
+            from .. import enterprise
+
+            ctx, error = _enterprise_actor()
+            if error:
+                return error
+            if ctx.get("role") not in ("admin", "owner"):
+                return Response.error(403, "需要管理员权限")
+            tenant = _enterprise_tenant(ctx, str(body.get("tenant_id") or ""))
+            if not tenant:
+                return Response.error(400, "缺少 tenant_id")
+            try:
+                result = enterprise.import_billing(
+                    tenant, str(body.get("provider") or ""), str(body.get("month") or ""),
+                    int(body.get("total_tokens") or 0),
+                    float(body.get("amount_usd") or 0),
+                    str(body.get("source") or "manual"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                return Response.error(400, str(exc))
+            return Response.json({"ok": True, **result})
+
+        @app.get("/api/enterprise/billing/reconcile")
+        async def enterprise_billing_reconcile(query: dict) -> Response:
+            from .. import enterprise
+
+            ctx, error = _enterprise_actor()
+            if error:
+                return error
+            if ctx.get("role") not in ("admin", "owner"):
+                return Response.error(403, "需要管理员权限")
+            tenant = _enterprise_tenant(ctx, _first(query, "tenant_id", ""))
+            if not tenant:
+                return Response.error(400, "缺少 tenant_id")
+            return Response.json({"ok": True, **enterprise.reconcile_billing(
+                tenant, _first(query, "provider", ""), _first(query, "month", ""))})
 
         @app.get("/api/status")
         async def status(query: dict) -> Response:
@@ -1531,7 +1940,29 @@ class LocalWSAdapter(MessageAdapter):
                 return denied
             from ..schedules import get_schedules
 
-            sid = (body or {}).get("id", (body or {}).get("schedule_id"))
+            body = body or {}
+            raw_ids = body.get("ids", body.get("schedule_ids"))
+            if isinstance(raw_ids, list):
+                store = get_schedules(_clean_uid(query))
+                deleted: list[int] = []
+                failed: list[dict[str, Any]] = []
+                for raw in dict.fromkeys(raw_ids):
+                    try:
+                        sid = int(raw)
+                    except (TypeError, ValueError):
+                        failed.append({"id": raw, "error": "任务 id 不对"})
+                        continue
+                    if store.remove(sid) is None:
+                        failed.append({"id": sid, "error": "没有这条定时任务"})
+                    else:
+                        deleted.append(sid)
+                return Response.json({
+                    "ok": bool(deleted),
+                    "deleted": deleted,
+                    "failed": failed,
+                })
+
+            sid = body.get("id", body.get("schedule_id"))
             if sid in (None, ""):
                 return Response.error(400, "缺少任务 id")
             if get_schedules(_clean_uid(query)).remove(sid) is None:
@@ -1578,6 +2009,120 @@ class LocalWSAdapter(MessageAdapter):
                     ],
                 })
             return Response.json({"providers": out})
+
+        # 聚合平台（OpenRouter / 硅基流动 / 百炼…）动辄几百个模型，内置清单永远追不上。
+        # 所以除了预设，再给一条「按 Key 去问供应商要清单」的路子。
+        _LIVE_MODELS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+
+        @app.get("/api/ai/models")
+        async def live_models(query: dict) -> Response:
+            if not _is_local(query):
+                return Response.error(403, "只允许从本机控制台调用")
+            from ..ai.providers import get_preset, normalize_provider_id
+            from ..config import provider_api_key, provider_base_url
+
+            provider = normalize_provider_id(_first(query, "provider", ""))
+            if not provider:
+                return Response.error(400, "缺少 provider")
+            api_key = provider_api_key(provider)
+            if not api_key:
+                return Response.error(400, "这家还没填 API Key，先去配置")
+            base_url = provider_base_url(provider).rstrip("/")
+            if not base_url.startswith(("http://", "https://")):
+                return Response.error(400, "接口地址不是 http(s)")
+
+            now = time.time()
+            cached = _LIVE_MODELS_CACHE.get(provider)
+            if cached and now - cached[0] < 600 and _first(query, "refresh", "") != "1":
+                return Response.json({"ok": True, "provider": provider, "cached": True,
+                                      "models": cached[1]})
+
+            import httpx
+
+            def _pull() -> list[dict[str, Any]]:
+                with httpx.Client(timeout=20.0, follow_redirects=False) as client:
+                    resp = client.get(base_url + "/models",
+                                      headers={"Authorization": f"Bearer {api_key}"})
+                if resp.status_code != 200:
+                    raise ValueError(f"供应商返回 {resp.status_code}")
+                payload = resp.json()
+                rows = payload.get("data") if isinstance(payload, dict) else None
+                if not isinstance(rows, list):
+                    raise ValueError("返回里没有 data 列表")
+                out: list[dict[str, Any]] = []
+                seen: set[str] = set()
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    mid = str(row.get("id") or "").strip()
+                    if not mid or len(mid) > 200 or mid in seen:
+                        continue
+                    seen.add(mid)
+                    out.append({
+                        "id": mid,
+                        "owned_by": str(row.get("owned_by") or "")[:80],
+                        # 各家字段名不统一，能拿到就拿，拿不到就空着 —— 不编。
+                        "context_window": int(row.get("context_length") or row.get("max_context_length") or 0)
+                        if str(row.get("context_length") or row.get("max_context_length") or "").isdigit() else 0,
+                    })
+                    if len(out) >= 2000:
+                        break
+                out.sort(key=lambda r: r["id"].lower())
+                return out
+
+            try:
+                models = await asyncio.to_thread(_pull)
+            except Exception as exc:  # noqa: BLE001
+                from ..collab import redact
+
+                return Response.error(502, "拉模型清单失败：" + redact(str(exc))[:200])
+            _LIVE_MODELS_CACHE[provider] = (now, models)
+            return Response.json({"ok": True, "provider": provider, "cached": False,
+                                  "base_url": base_url, "models": models,
+                                  "preset": get_preset(provider).label})
+
+        @app.get("/api/sessions/events")
+        async def session_events(query: dict) -> Response:
+            """会话事件流（只追加日志）——执行详情面板的数据源。"""
+            from ..config import DATA_DIR
+            from ..eventstream import EventStream
+            from ..identity import effective_uid as _eff
+            from ..session import get_sessions as _sess
+
+            uid = _eff(_first(query, "uid", "me"))
+            st = _sess().find(_first(query, "session_id", ""), owner_uid=uid)
+            if st is None:
+                return Response.error(404, "会话不存在")
+            try:
+                limit = max(1, min(2000, int(_first(query, "limit", "600") or 600)))
+            except (TypeError, ValueError):
+                limit = 600
+            stream = EventStream(DATA_DIR / "事件流", st.key)
+            rows: list[dict[str, Any]] = []
+            try:
+                for ev in stream.tail(limit):
+                    data = ev.data if isinstance(ev.data, dict) else {}
+                    rows.append({
+                        "seq": ev.seq,
+                        "at": ev.at,
+                        "kind": ev.kind,
+                        "text": (ev.text or "")[:600],
+                        "source": ev.source,
+                        "ref": ev.ref,
+                        "call_id": str(data.get("id") or "")[:160],
+                        "name": str(data.get("name") or data.get("tool") or "")[:120],
+                        "ok": data.get("ok"),
+                        "ms": data.get("ms"),
+                        "status": data.get("status") or "",
+                        "round": data.get("round"),
+                        "employee_id": str(data.get("employee_id") or "")[:100],
+                        "task_id": str(data.get("task_id") or "")[:120],
+                        "board": str(data.get("board") or "")[:40],
+                    })
+            except Exception as exc:  # noqa: BLE001
+                log.warning("读事件流失败：%s", exc)
+                return Response.json({"ok": True, "events": [], "note": "事件流读不到"})
+            return Response.json({"ok": True, "events": rows})
 
         @app.post("/api/ai/test")
         async def test_ai(query: dict, body: dict) -> Response:
@@ -1656,12 +2201,56 @@ class LocalWSAdapter(MessageAdapter):
 
         def _settings_payload() -> dict:
             from ..ai.providers import PRESETS
-            from ..config import config_env_override, config_path, get_config, provider_environment_lock
-            from ..security import ACTION_RISK_TAGS, ALWAYS_CONFIRM
+            from ..config import (config_env_override, config_path, get_config,
+                                  provider_environment_lock, provider_key_configured)
+            from ..security import ACTION_RISK_TAGS, ALWAYS_CONFIRM, effective_mode as _eff_mode
 
             cfg = get_config()
             key = cfg.ai.api_key or ""
             masked = (key[:6] + "…" + key[-4:]) if len(key) > 12 else ("已配置" if key else "")
+            key_state = provider_key_configured()
+
+            def provider_models(preset) -> list[dict[str, Any]]:
+                rows = [
+                    {
+                        "id": m.id,
+                        "label": m.label,
+                        "context_window": m.context_window,
+                        "vision": m.vision,
+                        "recommended": m.recommended,
+                        # 退役模型照样列出来（带标记），但界面必须能区分，
+                        # 否则用户选到一个「会直接报错」的模型还以为配好了。
+                        "available": m.available,
+                        "note": m.note,
+                        "reasoning_levels": ["low", "high", "max"] if (
+                            preset.id == "deepseek" and m.id in {"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"}
+                        ) else [],
+                    }
+                    for m in preset.models if m.chat_capable
+                ]
+                # 用户手填的模型不在内置清单里时，也要出现在同一份 payload 里，
+                # 否则界面每次打开都要靠「当前值兜底」，企业侧也读不到它。
+                if preset.id == cfg.ai.provider and cfg.ai.model and not any(
+                        row["id"] == cfg.ai.model for row in rows):
+                    try:
+                        from ..ai.model_profile import profile_for
+
+                        ctx = int(cfg.ai.context_window_override or profile_for(cfg.ai.model).context_window)
+                    except Exception:  # noqa: BLE001
+                        ctx = int(cfg.ai.context_window_override or 128_000)
+                    rows.append({
+                        "id": cfg.ai.model,
+                        "label": cfg.ai.model,
+                        "context_window": ctx,
+                        "vision": False,
+                        "recommended": False,
+                        "available": True,
+                        "note": "你手填的模型 ID。",
+                        "custom": True,
+                        "reasoning_levels": [],
+                    })
+                return rows
+
             return {
                 "config_path": str(config_path()),
                 "ai": {
@@ -1682,24 +2271,19 @@ class LocalWSAdapter(MessageAdapter):
                     {
                         "id": p.id, "label": p.label,
                         "base_url": p.base_url, "key_url": p.key_url,
+                        "docs_url": p.docs_url,
+                        "key_env": p.key_env,
+                        "tags": list(p.tags),
+                        "requires_manual_base_url": p.requires_manual_base_url,
+                        # 配过 Key 的供应商可以一键切模型，没配的要点进去填。
+                        "has_key": bool(key_state.get(p.id)),
                         "note": p.note,
-                        "models": [
-                            {
-                                "id": m.id,
-                                "label": m.label,
-                                "context_window": m.context_window,
-                                "vision": m.vision,
-                                "recommended": m.recommended,
-                                "reasoning_levels": ["low", "high", "max"] if (
-                                    p.id == "deepseek" and m.id in {"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"}
-                                ) else [],
-                            }
-                            for m in p.models if m.chat_capable
-                        ],
+                        "models": provider_models(p),
                     }
                     for p in PRESETS.values()
                 ],
                 "security": {
+                    "mode": _eff_mode(getattr(cfg, "security", None)),
                     "confirm_actions": list(getattr(cfg.security, "confirm_actions", []) or []),
                     "delete_allow_roots": list(getattr(cfg.security, "delete_allow_roots", []) or []),
                     # 「受控」= 把可关闭的那档全部加回确认名单。
@@ -1869,7 +2453,15 @@ class LocalWSAdapter(MessageAdapter):
                 node: dict[str, Any] = {}
                 for k in ("provider", "model", "base_url"):
                     if isinstance(ai.get(k), str) and (k != "provider" or ai[k].strip()):
-                        node[k] = ai[k].strip()
+                        value = ai[k].strip()
+                        if k == "model" and (len(value) > 200 or any(ord(ch) < 32 for ch in value)):
+                            return Response.error(400, "模型 ID 过长或包含控制字符")
+                        if k == "base_url" and value:
+                            if len(value) > 500 or any(ch.isspace() for ch in value):
+                                return Response.error(400, "接口地址过长或包含空白字符")
+                            if not value.lower().startswith(("http://", "https://")):
+                                return Response.error(400, "接口地址必须是 http:// 或 https://")
+                        node[k] = value
                 if "provider" in node:
                     from ..ai.providers import normalize_provider_id
                     from ..config import get_config, provider_environment_lock
@@ -1963,6 +2555,10 @@ class LocalWSAdapter(MessageAdapter):
             # 默认权限：哪些操作需要二次确认（只接受白名单里的动作名）
             sec = body.get("security") or {}
             if sec:
+                sec_node: dict[str, Any] = {}
+                mode = str(sec.get("mode") or "").strip().lower()
+                if mode in ("strict", "smart", "full"):
+                    sec_node["mode"] = mode
                 acts = sec.get("confirm_actions")
                 if isinstance(acts, list):
                     # >> 白名单从 ACTION_RISK_TAGS 推，不要硬编码<<
@@ -1982,10 +2578,10 @@ class LocalWSAdapter(MessageAdapter):
                     # 否则「完全访问」就能把它关掉，那道底线就没了。
                     allowed = ({str(v) for v in ACTION_RISK_TAGS.values()}
                                - {str(v) for v in ALWAYS_CONFIRM})
-                    updates["security"] = {
-                        "confirm_actions": [a for a in acts
-                                            if isinstance(a, str) and a in allowed],
-                    }
+                    sec_node["confirm_actions"] = [a for a in acts
+                                                   if isinstance(a, str) and a in allowed]
+                if sec_node:
+                    updates["security"] = sec_node
 
             if not updates:
                 return Response.error(400, "没有可保存的字段")
@@ -2001,6 +2597,16 @@ class LocalWSAdapter(MessageAdapter):
                 reset_ai()
             except Exception as exc:  # noqa: BLE001
                 log.debug("重建 AI 客户端失败（下次调用会重建）：%s", exc)
+
+            # 权限档位变了就重建安全闸门 —— 否则新档位要重启才生效，
+            # 界面显示已切换、实际还在按旧档拦/放，是最容易出事的那种假生效。
+            if "security" in updates:
+                try:
+                    from ..security import reset_gate
+
+                    reset_gate()
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("重建安全闸门失败：%s", exc)
 
             return Response.json({"ok": True, "note": note, **_settings_payload()})
 
@@ -2060,6 +2666,120 @@ class LocalWSAdapter(MessageAdapter):
             else:
                 ok, note = adapter._agent_ref.abort()
             return Response.json({"ok": ok, "note": note})
+
+        # ---------------------------------------------------- 语音输入
+        #
+        # 用 Windows 自带的语音识别引擎（System.Speech）在本机听一句转文字。
+        # >> 为什么不用云端 ASR <<
+        # 语音是隐私数据；而且这条路**离线可用**、无需额外 Key。
+        # 引擎缺失 / 没麦克风 / 没听清 三种情况分开报，别都糊成「失败」。
+        _VOICE_LOCK = asyncio.Lock()
+
+        def _voice_ps_script(seconds: int, wav_path: str) -> str:
+            head = f"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+function Out($o) {{ $o | ConvertTo-Json -Compress; exit 0 }}
+try {{
+  Add-Type -AssemblyName System.Speech
+  $recogs = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()
+  if (-not $recogs -or $recogs.Count -eq 0) {{
+    Out @{{ok=$false; error='NO_ENGINE'; detail='这台电脑没装 Windows 语音识别组件（设置 → 时间和语言 → 语音）'}}
+  }}
+  $target = $recogs | Where-Object {{ $_.Culture.Name -eq 'zh-CN' }} | Select-Object -First 1
+  if (-not $target) {{ $target = $recogs | Select-Object -First 1 }}
+  $engine = New-Object System.Speech.Recognition.SpeechRecognitionEngine($target)
+"""
+            if wav_path:
+                body = f"  $engine.SetInputToWaveFile('{wav_path}')\n"
+            else:
+                body = """  try { $engine.SetInputToDefaultAudioDevice() } catch {
+    Out @{ok=$false; error='NO_MIC'; detail='没找到麦克风：检查设备连接，以及 设置 → 隐私 → 麦克风 是否允许'}
+  }
+"""
+            tail = f"""  $engine.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+  $engine.InitialSilenceTimeout = [TimeSpan]::FromSeconds(9)
+  $result = $engine.Recognize([TimeSpan]::FromSeconds({seconds}))
+  if ($null -eq $result) {{
+    Out @{{ok=$false; error='NO_SPEECH'; detail='没听到说话（太小声或麦克风被占用），再试一次'}}
+  }}
+  Out @{{ok=$true; text=$result.Text; confidence=[math]::Round($result.Confidence, 2); culture=$target.Culture.Name}}
+}} catch {{
+  Out @{{ok=$false; error='ENGINE'; detail=$_.Exception.Message}}
+}}
+"""
+            return head + body + tail
+
+        @app.post("/api/voice/listen")
+        async def post_voice_listen(query: dict, body: dict) -> Response:
+            if not _is_local(query):
+                return Response.error(403, "语音输入只允许本机操作")
+            body = body or {}
+            try:
+                seconds = max(3, min(30, int(body.get("seconds") or 12)))
+            except (TypeError, ValueError):
+                seconds = 12
+            if _VOICE_LOCK.locked():
+                return Response.error(409, "上一句还在听，等它结束再说")
+
+            wav_b64 = str(body.get("wav_b64") or "").strip()
+            wav_path = ""
+            temp_file = None
+            if wav_b64:
+                # 供「浏览器/测试」把一段 WAV 直接送来识别（没有麦克风时也能验证链路）。
+                import base64 as _b64
+                import tempfile as _tempfile
+
+                try:
+                    raw = _b64.b64decode(wav_b64, validate=False)
+                except Exception:  # noqa: BLE001
+                    return Response.error(400, "wav_b64 不是有效的 base64")
+                if len(raw) < 44 or raw[:4] != b"RIFF":
+                    return Response.error(400, "送来的不是 WAV（缺 RIFF 头）")
+                if len(raw) > 20 * 1024 * 1024:
+                    return Response.error(400, "WAV 超过 20MB")
+                from ..skills import _temp_root
+
+                fd, wav_path = _tempfile.mkstemp(prefix="voice-", suffix=".wav", dir=str(_temp_root()))
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(raw)
+                temp_file = wav_path
+
+            import base64
+            import subprocess
+
+            script = _voice_ps_script(seconds, wav_path)
+            encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+
+            def _run() -> dict:
+                proc = subprocess.run(  # noqa: S603
+                    ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                    capture_output=True, timeout=seconds + 30,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                out = (proc.stdout or b"").decode("utf-8", "replace").strip()
+                line = out.splitlines()[-1] if out else ""
+                if not line:
+                    err = (proc.stderr or b"").decode("utf-8", "replace")[:300]
+                    return {"ok": False, "error": "ENGINE", "detail": err or "识别进程没有输出"}
+                return json.loads(line)
+
+            try:
+                async with _VOICE_LOCK:
+                    result = await asyncio.to_thread(_run)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("语音识别失败：%s", exc)
+                return Response.json({"ok": False, "error": "ENGINE",
+                                      "detail": f"识别进程出错：{type(exc).__name__}"})
+            finally:
+                if temp_file:
+                    try:
+                        os.unlink(temp_file)
+                    except OSError:
+                        pass
+            if not isinstance(result, dict):
+                return Response.json({"ok": False, "error": "ENGINE", "detail": "识别结果格式不对"})
+            return Response.json(result)
 
         # ---------------------------------------------- 系统级设置（2026-10-14）
         #
@@ -2197,6 +2917,22 @@ class LocalWSAdapter(MessageAdapter):
                 out.append("</ul>")
 
             return Response.json({"ok": True, "html": "\n".join(out)})
+
+        @app.get("/api/plugins")
+        async def get_plugin_list(query: dict) -> Response:
+            """统一插件清单：内置能力 / 技能 / MCP。
+
+            和技能市场共用同一份 pluginstore，别在前端再拼一套。
+            `reload=True` 让刚装/刚卸的技能立刻反映到插件市场。
+            """
+            from ..pluginstore import get_plugins
+
+            ps = get_plugins(reload=True)
+            return Response.json({
+                "ok": True,
+                "stats": ps.stats(),
+                "items": [p.to_dict() for p in ps.list()],
+            })
 
         @app.post("/api/plugins/toggle")
         async def post_plugin_toggle(query: dict, body: dict) -> Response:
@@ -2874,7 +3610,8 @@ class LocalWSAdapter(MessageAdapter):
                                           "speakers": [], "models": [],
                                           "detail": "聊天室插件没挂上（配置里 slots.forum 被关掉了）"})
                 running = tuple(plugin.running_ids())
-                rooms = await asyncio.to_thread(list_rooms, 20, running)
+                rooms = await asyncio.to_thread(list_rooms, 20, running, owner=_clean_uid(query))
+                running = tuple(room['id'] for room in rooms if room['alive'])
                 return Response.json({
                     "ok": True, "mounted": True, "rooms": rooms,
                     "running": list(running),
@@ -2895,7 +3632,7 @@ class LocalWSAdapter(MessageAdapter):
             try:
                 from ..plugins.forum import room_detail
 
-                data = await asyncio.to_thread(room_detail, room_id)
+                data = await asyncio.to_thread(room_detail, room_id, owner=_clean_uid(query))
                 if data is None:
                     return Response.error(404, "没有这个房间（房间号错了，或记录已被清掉）")
                 return Response.json({"ok": True, "room": data})
@@ -2929,6 +3666,7 @@ class LocalWSAdapter(MessageAdapter):
                 ok, err, room = await plugin.start_background(
                     topic=str(body.get("topic") or ""),
                     participants=participants,
+                    background=str(body.get("background") or ""),
                     constraints=str(body.get("constraints") or ""),
                     done_when=str(body.get("done_when") or ""),
                     rounds=body.get("rounds"),
@@ -2944,6 +3682,127 @@ class LocalWSAdapter(MessageAdapter):
             except Exception as exc:  # noqa: BLE001
                 log.error("聊天室开工失败：%s", exc, exc_info=True)
                 return Response.error(500, f"聊天室开工失败：{type(exc).__name__}: {exc}"[:200])
+
+        @app.post("/api/forum/discuss")
+        async def post_forum_discuss(query: dict, body: dict) -> Response:
+            """聊天式讨论：建群 + 后台让每人先发言，返回房间号。
+
+            >> 和 /api/forum/start 的区别 <<
+            start 是「多轮作答 + 投票」的辩论房；这里是群聊房：
+            时间线 + 随时插话（/api/forum/say），界面也是聊天气泡。
+            """
+            denied = _require_local(query)
+            if denied is not None:
+                return denied
+            body = body if isinstance(body, dict) else {}
+            uid = _clean_uid(query, body)
+            try:
+                from ..plugins.forum import get_forum
+
+                plugin = get_forum()
+                if plugin is None:
+                    return Response.error(409, "聊天室插件没挂上，开不了房间")
+                participants = body.get("participants")
+                if isinstance(participants, str):
+                    participants = [p.strip() for p in participants.split(",") if p.strip()]
+                ok, err, room = await plugin.start_chat_background(
+                    topic=str(body.get("topic") or ""),
+                    perspective=str(body.get("perspective") or "产品经理"),
+                    participants=participants if isinstance(participants, list) else None,
+                    count=body.get("count") or 4,
+                    background=str(body.get("background") or ""),
+                    context={"uid": uid, "channel": "local",
+                             "employee_id": str(body.get("employee_id") or ""),
+                             "session_key": str(body.get("session_key") or ""),
+                             "operation_id": "console"},
+                )
+                if not ok:
+                    return Response.error(400, err[:400])
+                return Response.json({"ok": True, "room_id": room["id"], "room": room},
+                                     status=201)
+            except Exception as exc:  # noqa: BLE001
+                log.error("聊天室开群失败：%s", exc, exc_info=True)
+                return Response.error(500, f"聊天室开群失败：{type(exc).__name__}: {exc}"[:200])
+
+        @app.post("/api/forum/say")
+        async def post_forum_say(query: dict, body: dict) -> Response:
+            """随时插话：不打断已经发出的发言，但下一句必须接上你说的话。"""
+            denied = _require_local(query)
+            if denied is not None:
+                return denied
+            body = body if isinstance(body, dict) else {}
+            uid = _clean_uid(query, body)
+            room_id = str(body.get("room_id") or "")[:40]
+            try:
+                from ..plugins.forum import get_forum
+
+                plugin = get_forum()
+                if plugin is None:
+                    return Response.error(409, "聊天室插件没挂上")
+                ok, err, room = await plugin.chat_say(
+                    room_id, str(body.get("text") or ""),
+                    context={"uid": uid, "channel": "local",
+                             "employee_id": str(body.get("employee_id") or ""),
+                             "session_key": str(body.get("session_key") or ""),
+                             "operation_id": "console"},
+                )
+                if not ok:
+                    return Response.error(400, err[:300])
+                return Response.json({"ok": True, "room": room})
+            except Exception as exc:  # noqa: BLE001
+                log.error("聊天室插话失败：%s", exc, exc_info=True)
+                return Response.error(500, f"插话失败：{type(exc).__name__}: {exc}"[:200])
+
+        @app.post("/api/forum/execute")
+        async def post_forum_execute(query: dict, body: dict) -> Response:
+            from ..identity import current_enterprise
+            if not _is_local(query) or current_enterprise():
+                return Response.error(403, "聊天室执行交接目前仅开放给本机桌面会话。")
+            from ..plugins.forum import execution_brief, reserve_execution, room_detail
+            from ..session import get_sessions
+
+            body = body if isinstance(body, dict) else {}
+            owner = _clean_uid(query, body)
+            uid = _sender_uid(body.get("uid") or _first(query, "uid"))
+            room_id = str(body.get("room_id") or "")[:40]
+            selected = get_sessions().find(str(body.get("session_id") or "")[:120], owner_uid=owner)
+            if selected is None or selected.employee_id:
+                return Response.error(409, "请选择属于你的普通会话（不能绑定单个岗位）。")
+            room = room_detail(room_id, owner=owner)
+            if room is None:
+                return Response.error(404, "没有这个讨论。")
+            try:
+                text = execution_brief(room)
+                turn = reserve_execution(room_id, selected.key)
+            except ValueError as exc:
+                return Response.error(409, str(exc))
+            except FileExistsError:
+                return Response.error(409, "此讨论已有交接记录，未重复提交。请查看原执行会话。")
+            peers = adapter._clients.get(uid)
+            if peers:
+                adapter._session_clients.setdefault(selected.key, set()).update(peers)
+            await bus.publish_inbound(InboundMessage(
+                channel=adapter.name, sender=uid, sender_name="控制台", text=text,
+                session_id=selected.key, id=turn, raw={"via": "forum_handoff"}))
+            return Response.json({"ok": True, "turn_id": turn, "text": "应用聊天室决议：" + str(room.get("topic") or "")})
+
+        @app.post("/api/forum/feishu")
+        async def post_forum_feishu(query: dict, body: dict) -> Response:
+            # 一套进程级飞书凭据不能供远程租户共用。
+            from ..identity import current_enterprise
+            if not _is_local(query) or ServerAuth.server_mode() or current_enterprise():
+                return Response.error(403, "此版本仅支持本机桌面导出到已配置的飞书表。")
+            from ..plugins.forum import export_feishu, room_detail
+
+            body = body if isinstance(body, dict) else {}
+            room = room_detail(str(body.get("room_id") or "")[:40], owner=_clean_uid(query, body))
+            if room is None:
+                return Response.error(404, "没有这个讨论。")
+            try:
+                record_id = await export_feishu(room)
+            except ValueError as exc:
+                return Response.error(409, str(exc))
+            return Response.json({"ok": True, "record_id": record_id})
 
         @app.post("/api/forum/note")
         async def post_forum_note(query: dict, body: dict) -> Response:
@@ -2963,7 +3822,7 @@ class LocalWSAdapter(MessageAdapter):
                 if plugin is None:
                     return Response.error(409, "聊天室插件没挂上")
                 ok, err, room = await plugin.start_note_background(
-                    room_id, note, context={"channel": "local", "operation_id": "console"})
+                    room_id, note, context={"uid": _clean_uid(query, body), "channel": "local", "operation_id": "console"})
                 if not ok:
                     return Response.error(409 if "还在跑" in err else 404, err[:400])
                 return Response.json({"ok": True, "room_id": room_id})
@@ -2976,10 +3835,12 @@ class LocalWSAdapter(MessageAdapter):
             denied = _require_local(query)
             if denied is not None:
                 return denied
-            from ..plugins.forum import get_forum
+            from ..plugins.forum import get_forum, room_detail
 
             room_id = str(body.get("room_id") or "")[:40] if isinstance(body, dict) else ""
             plugin = get_forum()
+            if room_detail(room_id, owner=_clean_uid(query, body)) is None:
+                return Response.error(404, "没有这个讨论。")
             if not plugin or not plugin.stop_background(room_id):
                 return Response.error(409, "这间房没有正在运行的后台讨论。")
             return Response.json({"ok": True, "room_id": room_id})
@@ -3116,15 +3977,16 @@ class LocalWSAdapter(MessageAdapter):
 
                 # 拉 GitHub / 解压是同步阻塞，网络一慢就无限等 ——
                 # 用户看到的是按钮一直「审计中」，以为点了没反应。
+                # 克隆失败会再试两个镜像，单次 90 秒 → 总预算给到 200 秒。
                 result = await asyncio.wait_for(
                     asyncio.to_thread(preview, str(body.get("source") or ""),
                                       str(body.get("subdir") or "")),
-                    timeout=90,
+                    timeout=200,
                 )
             except asyncio.TimeoutError:
                 return Response.json(
-                    {"ok": False, "message": "审计超过 90 秒没完成：多半是拉 GitHub "
-                                             "超时，或代理挡住了下载。换个来源再试。"},
+                    {"ok": False, "message": "审计超过 200 秒没完成：多半是拉 GitHub "
+                                             "超时（直连和镜像都试过了），换个来源再试。"},
                     status=504)
             except Exception as exc:  # noqa: BLE001
                 log.error("技能预览失败：%s", exc, exc_info=True)
@@ -3146,17 +4008,53 @@ class LocalWSAdapter(MessageAdapter):
                     asyncio.to_thread(install, str(body.get("source") or ""),
                                       str(body.get("subdir") or ""),
                                       confirm=confirm),
-                    timeout=120,
+                    timeout=260,
                 )
             except asyncio.TimeoutError:
                 return Response.json(
-                    {"ok": False, "message": "安装超过 120 秒没完成：下载或解压卡住了，"
+                    {"ok": False, "message": "安装超过 260 秒没完成：下载或解压卡住了，"
                                              "换个来源或检查网络后再试。"},
                     status=504)
             except Exception as exc:  # noqa: BLE001
                 log.error("技能安装失败：%s", exc, exc_info=True)
                 return Response.error(500, f"技能安装失败：{type(exc).__name__}: {exc}"[:200])
             return Response.json(result, status=200 if result.get("ok") else 409)
+
+        @app.post("/api/skills/uninstall")
+        async def post_skill_uninstall(query: dict, body: dict) -> Response:
+            """批量卸载外部技能。内置技能不能删，跳过并如实说明。"""
+            denied = _require_local(query)
+            if denied is not None:
+                return denied
+            body = body if isinstance(body, dict) else {}
+            ids = body.get("ids") or body.get("names") or []
+            if isinstance(ids, str):
+                ids = [ids]
+            if not isinstance(ids, list) or not ids:
+                return Response.error(400, "要删哪些？给 ids 数组。")
+
+            def _run() -> dict[str, Any]:
+                from ..marketplace import snapshot
+                from ..skills import get_skills
+
+                store = get_skills()
+                removed: list[dict[str, str]] = []
+                failed: list[dict[str, str]] = []
+                for raw in ids[:200]:
+                    key = str(raw or "").strip()
+                    if not key:
+                        continue
+                    ok, note = store.uninstall(key)
+                    (removed if ok else failed).append({"id": key, "note": note})
+                return {"ok": True, "removed": removed, "failed": failed,
+                        "snapshot": snapshot()}
+
+            try:
+                result = await asyncio.to_thread(_run)
+            except Exception as exc:  # noqa: BLE001
+                log.error("技能卸载失败：%s", exc, exc_info=True)
+                return Response.error(500, f"技能卸载失败：{type(exc).__name__}: {exc}"[:200])
+            return Response.json(result)
 
         @app.post("/api/quit")
         async def post_quit(query: dict, body: dict) -> Response:
@@ -4201,6 +5099,9 @@ class LocalWSAdapter(MessageAdapter):
                     "uid": uid,
                     "hint": "随便说点什么。发「帮助」看能力清单。",
                 })
+                # 前端带来的 session_id 找不到时，给这条连接开一个干净会话。
+                # 只开一次：同一条连接后续的消息继续用它，不然每句话都新开一个。
+                orphan_session_key = ""
                 while True:
                     raw = await ws.receive_json()
                     if not isinstance(raw, dict):
@@ -4236,18 +5137,24 @@ class LocalWSAdapter(MessageAdapter):
                         owner = effective_uid(uid)
                         selected = get_sessions().find(requested_session, owner_uid=owner)
                         if selected is None:
-                            # >> 会话被删掉后，前端 localStorage 里还留着旧 id <<
-                            # 以前直接报「会话不存在」并丢掉这条消息 ——
-                            # 用户点代码页的「历史记录」时看到的就是这句，
-                            # 而真正该做的是回到默认会话继续，不要把话吞掉。
-                            selected = (get_sessions().find(
-                                            f"local:{owner}", owner_uid=owner)
-                                        or get_sessions().get(f"local:{owner}"))
-                            if not selected.owner_uid:
-                                selected.owner_uid = owner
+                            # >> 会话找不到时绝不能回落到共享的 local:<uid> <<
+                            # 那个会话攒着所有没带 session_id 的历史，回落过去等于
+                            # 把别的对话的上下文塞进这一轮 —— 用户看到的是「我明明
+                            # 开了个新对话，它却接着上次的话往下说」。
+                            # 正确做法是开一个干净会话（每条连接只开一次）。
+                            if orphan_session_key:
+                                selected = get_sessions().find(orphan_session_key, owner_uid=owner)
+                            if selected is None:
+                                from ..spaces import get_spaces
+
+                                spaces = get_spaces()
+                                space = spaces.resolve(owner, "")
+                                selected = get_sessions().create(owner, space_id=space.slug)
+                                selected.directory_snapshot = spaces.snapshot(space.slug)
                                 get_sessions().save(selected.key)
-                            log.warning("会话 %s 不存在，本轮回落到 %s",
-                                        requested_session, selected.key)
+                                orphan_session_key = selected.key
+                            log.warning("会话 %s 不存在，已改用新会话 %s",
+                                        requested_session, selected.session_id)
                         # 旧 local:<uid> 会话的正式 ID可能是 UUID，运行时仍必须回到原 key。
                         resolved_session_key = selected.key
                     # >> 登记「这条连接正在看哪个会话」 <<

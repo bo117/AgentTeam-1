@@ -195,6 +195,7 @@ def attach_tray(window) -> None:
             form.FormClosed += dispose
             tray.Visible = True
             registered = True
+            log.info("系统托盘已注册（图标 %s）", "自带" if ICON.is_file() else "系统默认")
             try:
                 user32 = _window_mark_api()
                 hwnd = form.Handle.ToInt64()

@@ -174,6 +174,78 @@ def provider_environment_lock() -> bool:
     return any(os.environ.get(name) for name in ("AI_PROVIDER", "AI_API_KEY", "AI_BASE_URL", "AI_MODEL"))
 
 
+def provider_api_key(provider_id: str) -> str:
+    """取某家供应商存着的 Key（当前生效的那家优先）。**只给服务端用，绝不回前端。**"""
+    from .ai.providers import normalize_provider_id
+
+    wanted = normalize_provider_id(provider_id or "")
+    try:
+        raw = _read_yaml_mapping(config_path())
+    except ValueError:
+        return ""
+    ai = raw.get("ai") or {}
+    if normalize_provider_id(str(ai.get("provider") or "deepseek")) == wanted:
+        current = str(ai.get("api_key") or "").strip()
+        if current:
+            return current
+    profiles = raw.get("ai_provider_profiles")
+    if isinstance(profiles, dict):
+        for pid, node in profiles.items():
+            if normalize_provider_id(str(pid)) == wanted and isinstance(node, dict):
+                return str(node.get("api_key") or "").strip()
+    return ""
+
+
+def provider_base_url(provider_id: str) -> str:
+    """某家供应商实际该用的地址：当前生效的那家可能手填过 base_url。"""
+    from .ai.providers import get_preset, normalize_provider_id
+
+    wanted = normalize_provider_id(provider_id or "")
+    try:
+        raw = _read_yaml_mapping(config_path())
+    except ValueError:
+        return get_preset(wanted).base_url
+    ai = raw.get("ai") or {}
+    if normalize_provider_id(str(ai.get("provider") or "deepseek")) == wanted:
+        manual = str(ai.get("base_url") or "").strip()
+        if manual:
+            return manual
+    profiles = raw.get("ai_provider_profiles")
+    if isinstance(profiles, dict):
+        for pid, node in profiles.items():
+            if normalize_provider_id(str(pid)) == wanted and isinstance(node, dict):
+                manual = str(node.get("base_url") or "").strip()
+                if manual:
+                    return manual
+    return get_preset(wanted).base_url
+
+
+def provider_key_configured() -> dict[str, bool]:
+    """各供应商是否已经存了 Key。只回布尔，界面用来标「未配置」。
+
+    切换供应商时旧 Key 会存进 ``ai_provider_profiles``，所以「配过哪几家」
+    必须连那份一起看，否则切走的供应商会被误标成没配过。
+    """
+    from .ai.providers import normalize_provider_id
+
+    try:
+        raw = _read_yaml_mapping(config_path())
+    except ValueError:
+        return {}
+    out: dict[str, bool] = {}
+    profiles = raw.get("ai_provider_profiles")
+    if isinstance(profiles, dict):
+        for pid, node in profiles.items():
+            if isinstance(node, dict) and str(node.get("api_key") or "").strip():
+                out[normalize_provider_id(str(pid))] = True
+    ai = raw.get("ai") or {}
+    if str(ai.get("api_key") or "").strip():
+        out[normalize_provider_id(str(ai.get("provider") or "deepseek"))] = True
+    if config_env_override("api_key"):
+        out[_configured_provider()] = True
+    return out
+
+
 def _sanitize_proxy_env() -> None:
     """去掉 NO_PROXY 里的方括号 IPv6 写法。
 
@@ -574,6 +646,9 @@ class WechatSetupConfig(ConfigModel):
 class SecurityConfig(ConfigModel):
     """安全边界。高危操作一律需要二次确认。"""
 
+    #: 权限档位：strict（所有命令都问）/ smart（只读命令自动，其余按规则问）/ full（除硬底线外不问）。
+    #: 留空 = 按 confirm_actions 自动推断（空 = full，非空 = smart），旧配置行为不变。
+    mode: str = ""
     #: 需要二次确认的高危动作名
     confirm_actions: list[str] = Field(
         default_factory=lambda: [

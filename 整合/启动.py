@@ -40,6 +40,44 @@ import sys
 # 这个可以用 `GetConsoleWindow()` 问 Windows 拿到。
 # 现在把无控制台时的输出写进「数据/日志/启动输出.log」，
 # 双击出问题时去这个文件看得到它到底做了什么。
+def _own_console_window() -> int:
+    """返回「只属于本进程」的控制台窗口句柄；共享终端返回 0。
+
+    >> 为什么不能见到控制台就藏 <<
+    从 cmd / PowerShell 里运行 `python 启动.py` 时，控制台是用户自己开的，
+    里面有他的历史输出。把它藏掉等于把人家的终端窗口吞了。
+    GetConsoleProcessList 只有 1 个进程时，才是双击 .py 时系统新建的窗口，
+    这时隐藏才是安全的。
+    """
+    if os.name != "nt":
+        return 0
+    try:
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        hwnd = int(k32.GetConsoleWindow() or 0)
+        if not hwnd:
+            return 0
+        buf = (ctypes.c_uint32 * 8)()
+        count = int(k32.GetConsoleProcessList(buf, 8))
+        return hwnd if count <= 1 else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _hide_own_console() -> None:
+    """把双击 .py 时弹出的黑框藏掉；共享终端不受影响。"""
+    hwnd = _own_console_window()
+    if not hwnd:
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.user32.ShowWindow(hwnd, 0)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _has_console() -> bool:
     """stdout 的输出**外部能不能读到**。
 
@@ -73,6 +111,10 @@ def _has_console() -> bool:
     判据只回答一件事：**双击桌面图标时，用户能不能在屏幕上看到输出？**
     答案就是「没有控制台窗口，且解释器是 pythonw」。
     """
+    if os.environ.get("WDA_NO_CONSOLE"):
+        # 父进程明确要求「无窗口」：哪怕解释器是 python.exe，
+        # 这个子进程也没有可显示的控制台，输出必须走日志文件。
+        return False
     if sys.stdout is None:
         return False
     if os.name != "nt":
@@ -163,6 +205,15 @@ def _runtime_variants() -> set[Path]:
 
 
 def _in_runtime() -> bool:
+    # >> 先按目录判断，别只靠 resolve() <<
+    # 有的 venv 用软链接 / 重定向器创建，resolve() 会把
+    # `.venv\Scripts\pythonw.exe` 还原成基座解释器；只看集合时
+    # 偶尔会漏判，于是又 handoff 一次，进程链变成三层。
+    try:
+        if Path(sys.executable).parent.resolve() == VENV_PY.parent.resolve():
+            return True
+    except OSError:
+        pass
     try:
         return Path(sys.executable).resolve() in _runtime_variants()
     except OSError:
@@ -189,17 +240,30 @@ def _ensure_venv() -> None:
 
 def _handoff() -> int:
     """换用指定运行时解释器重跑自己，不覆盖已有项目 .venv。"""
+    gui = len(sys.argv) == 1
     runtime = _runtime_python()
     if not os.environ.get("WDA_PYTHON") and not runtime.exists():
         _ensure_venv()
         runtime = VENV_PY
+
+    # >> 这里原来是 `sys.stdout is None`，又是旧坑 <<
+    # pythonw 下 stdout 是有效句柄（只是没有接收端），条件不成立，
+    # 于是用 python.exe 拉起子进程时系统又开了一个黑框。
+    # 正确判据是「当前有没有真实控制台」：双击 / pythonw 都算没有。
+    detached = gui and (not _has_console() or bool(_own_console_window()))
+    if detached and os.name == "nt":
+        # 子进程用 pythonw，否则无窗口启动的 python.exe 会再弹一个控制台。
+        pythonw = runtime.with_name("pythonw.exe")
+        if pythonw.exists():
+            runtime = pythonw
     env = dict(os.environ, WDA_BOOTSTRAPPED="1")
-    flags = 0
-    if os.name == "nt" and sys.stdout is None:
-        # 当前进程没有控制台（pythonw / 无窗口启动）：直接起 python.exe
-        # 会由系统新建一个控制台窗口 —— 又是一个黑框。用 CREATE_NO_WINDOW
-        # 让它同样无窗口；输出本来就走日志文件，不丢信息。
-        flags = subprocess.CREATE_NO_WINDOW
+    if detached:
+        env["WDA_NO_CONSOLE"] = "1"
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" and detached else 0
+    if gui and os.name == "nt":
+        # 第一次运行时 _ensure_venv 会打印安装进度；装完再藏窗口，
+        # 然后交给无窗口的子进程，用户不会对着一个空黑框等着。
+        _hide_own_console()
     try:
         return subprocess.call(
             [str(runtime), str(Path(__file__).resolve()), *sys.argv[1:]],
@@ -252,6 +316,11 @@ def _ensure_desktop_launcher() -> None:
 
 
 def main() -> int:
+    # 双击 .py 时系统会配一个只属于本进程的黑框。环境已就绪就立刻藏掉；
+    # 从已有终端运行时 GetConsoleProcessList 会看到多个进程，不动人家的窗口。
+    if len(sys.argv) == 1 and VENV_PY.exists():
+        _hide_own_console()
+
     # 双击进来时用的是系统 Python，先换到 .venv 再干活
     if not getattr(sys, "frozen", False) and not os.environ.get("WDA_BOOTSTRAPPED") and not _in_runtime():
         return _handoff()

@@ -1500,7 +1500,7 @@ class Agent:
         # 「帮我把这个整理成一套完整可复现的工作流」是一句**确定意图**；
         # 交给模型自由发挥，它会写一份漂亮但没跑过的流程 —— 那正好是用户不要的。
         # 这里直接从本轮真实派单记录里取步骤、岗位、工具、依赖、验收。
-        if text and not employee_id:
+        if text and not employee_id and (msg.raw or {}).get("via") != "forum_handoff":
             from .workflows import build_from_session, summary_line, wants_save
 
             if wants_save(text):
@@ -1537,7 +1537,10 @@ class Agent:
                 return
 
         # ---------------- 2. 控制命令
-        decision = await route(text, list(st.history))
+        forum_handoff = (msg.raw or {}).get("via") == "forum_handoff" and not employee_id
+        # 仅服务端提交的决议走主管路径，不让引用的讨论原文触发普通意图路由。
+        decision = (RouteDecision(Mode.CHAT, 1.0, "聊天室已确认决议", team_workflow=True)
+                    if forum_handoff else await route(text, list(st.history)))
         if decision.mode is Mode.COMMAND:
             await self._handle_command(msg, st, text)
             return
@@ -1931,6 +1934,14 @@ class Agent:
                 "ok": ev.get("ok"),
                 "ms": ev.get("ms", 0),
                 "summary": ev.get("summary", ""),
+                # 执行详情面板要按员工/板块归组；这几个字段以前被白名单丢了，
+                # 于是刷新后只剩「做了什么」，不知道「谁做的」。
+                "detail": str(ev.get("detail") or "")[:400],
+                "status": ev.get("status", ""),
+                "employee_id": ev.get("employee_id", ""),
+                "task_id": ev.get("task_id", ""),
+                "board": ev.get("board", ""),
+                "round": ev.get("round", 0),
             })
             if sink is not None:
                 await sink(msg.session_key, {**ev, "reply_to": msg.id, "sender": msg.sender})
@@ -2458,6 +2469,9 @@ class Agent:
             execution = receipt.snapshot()
         else:
             execution = None
+        # 前端带来的 session_id 找不到时服务端会另开一个会话，
+        # 把真实 ID 告诉前端，它才能把后续消息发到同一个会话里。
+        session_id = str(getattr(st, "session_id", "") or "")
         try:
             from .context import measure, window_for
 
@@ -2470,6 +2484,7 @@ class Agent:
             return {
                 "model": ai.endpoint.model,
                 "provider": ai.endpoint.provider_label,
+                "session_id": session_id,
                 "latency_ms": int(latency * 1000),
                 "session_tokens": int(ai.usage_total.get("total", 0)),
                 "ctx_used": usage.used,
@@ -2481,7 +2496,7 @@ class Agent:
             }
         except Exception as exc:  # noqa: BLE001
             log.debug("元信息构造失败：%s", exc)
-            return {}
+            return {"session_id": session_id} if session_id else {}
 
     async def _mcp_seed_manifest(self) -> None:
         """后台把「还没有离线清单」的 MCP server 列一次工具，结果落盘。
@@ -2717,7 +2732,12 @@ class Agent:
             from .skills import get_skills
 
             store = get_skills()
-            hits = [s for s in store.match(text) if s.has_code and not s.issues]
+            # 内置代码技能不因审计 issues 被拦：代码随项目发货，
+            # 审计是给「装陌生技能之前」看的，不是拿来禁运自家技能。
+            hits = [
+                s for s in store.match(text)
+                if s.has_code and (s.builtin or not s.issues)
+            ]
         except Exception as exc:  # noqa: BLE001
             log.warning("技能匹配失败：%s", exc)
             return None
@@ -2888,6 +2908,29 @@ class Agent:
         # 文件大小闸门
         files = self._filter_files(result.files)
 
+        # 事件流补记工具步骤：聊天模式在 _handle_chat 里自己写，
+        # 其他模式（系统/办公/代码）以前一条都不写 —— 执行详情翻历史就只剩聊天记录。
+        if result.steps:
+            try:
+                from .config import DATA_DIR
+                from .eventstream import EventStream, KIND_TOOL_CALL, KIND_TOOL_RESULT
+
+                stream = EventStream(DATA_DIR / "事件流", msg.session_key)
+                for step in result.steps:
+                    kind = str(step.get("kind") or "")
+                    if kind not in ("tool_start", "tool_end"):
+                        continue
+                    tool = str(step.get("name") or step.get("tool") or "")
+                    payload = {k: step.get(k) for k in ("id", "name", "ok", "ms", "status") if step.get(k) is not None}
+                    if kind == "tool_start":
+                        stream.append(KIND_TOOL_CALL, str(step.get("text") or ""),
+                                      source=f"tool:{tool}" if tool else "tool", data=payload)
+                    else:
+                        stream.append(KIND_TOOL_RESULT, str(step.get("text") or ""),
+                                      source=f"tool:{tool}" if tool else "tool", data=payload)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("事件流补记失败（忽略）：%s", exc)
+
         meta = self._meta(msg.sender, st)
         # 思考过程 + 本次调用的速度数据：随回复带给前端
         # （折叠块 / 底部小字 —— 「每一秒都在干活」的可视化证据）
@@ -2918,9 +2961,38 @@ class Agent:
                         "confirmation_id": confirmation_id,
                         "operation_id": pending.operation_id,
                         "action": pending.action,
+                        "description": getattr(pending, "description", ""),
+                        "command": str(
+                            pending.params.get("command")
+                            or pending.params.get("path")
+                            or ""
+                        ),
                         "reply_to": msg.id,
                         "expires_at": pending.created_at + pending.ttl,
                     }
+
+        # 普通（非代码）模式的待确认动作也带上结构化信息 ——
+        # 前端据此渲染成审批卡（执行/取消/解释），不再只给一段纯文本。
+        if msg.channel == "local" and "pending_confirmation" not in meta:
+            try:
+                pending_sys = self.gate.peek_pending(msg.session_key)
+            except Exception as exc:  # noqa: BLE001
+                pending_sys = None
+                log.debug("读取待确认动作失败：%s", exc)
+            if pending_sys is not None and pending_sys.mode != "coding":
+                meta["pending_confirmation"] = {
+                    "action": pending_sys.action,
+                    "description": getattr(pending_sys, "description", ""),
+                    "command": str(
+                        pending_sys.params.get("command")
+                        or pending_sys.params.get("path")
+                        or pending_sys.params.get("target")
+                        or ""
+                    ),
+                    "mode": pending_sys.mode,
+                    "reply_to": msg.id,
+                    "expires_at": pending_sys.created_at + pending_sys.ttl,
+                }
 
         if ask_dicts:
             # 发列表，前端按数组渲染多张卡片；同时保留单数供老前端。

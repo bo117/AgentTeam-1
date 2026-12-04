@@ -33,6 +33,7 @@ import mimetypes
 import os
 import secrets
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -107,7 +108,8 @@ class Response:
 
     @classmethod
     def file(cls, path: Path, *, content_type: str = "", download_name: str = "",
-             close_conn: bool = False) -> Response:
+             close_conn: bool = False,
+             headers: list[tuple[str, str]] | None = None) -> Response:
         """发一个磁盘文件。
 
         >> `close_conn` 必须在这里也声明一份 <<
@@ -122,6 +124,7 @@ class Response:
                                           or "application/octet-stream"),
             download_name=download_name,
             close_conn=close_conn,
+            headers=headers,
         )
 
     @classmethod
@@ -209,29 +212,13 @@ class EventStream:
 #: 用 `__file__` 定位一次，两个模块各算各的，结果一样。
 WEB_STATIC_ROOT = BUNDLE_ROOT / "wda" / "web"
 
+#: 新版 React 前端的构建产物目录。存在时优先于旧前端提供服务；
+#: 回滚 = 删掉这个目录，旧前端立刻恢复，不需要改代码。
+WEB_NEXT_ROOT = BUNDLE_ROOT / "wda" / "web_next"
 
-def _serve_web_static(path: str) -> Response | None:
-    """把 URL 路径映射到 `wda/web/` 下的真实文件。
 
-    返回 None = 这里没有这个文件，让调用方继续走 404。
-
-    >> 不设前缀白名单，改成「文件真的存在才服务」 <<
-    第一版只允许 `/app/` `/桥接/` `/services/` 三个前缀，
-    结果 `/app`（浏览器地址栏少个尾斜杠）匹配不上，直接 404 ——
-    而用户在地址栏里输的就是 `/app`。
-    **与其穷举前缀，不如直接问文件系统**：
-    `resolve()` 之后还在 `wda/web/` 里、且确实是个文件，就发出去。
-
-    >> 目录请求自动补 index.html <<
-    `/app` 和 `/app/` 都映射到 `app/index.html`，
-    两种写法都能开。
-
-    >> 安全：resolve 之后必须还在根目录里 <<
-    这个服务默认只听本机，但 `allow_lan` 打开时能被局域网访问，
-    那时 `/../../配置/配置.yaml` 就能把 API Key 读走。
-    只看字符串里有没有 `..` 不够（符号链接也能绕），
-    必须 `resolve()` 之后比真实路径前缀。
-    """
+def _serve_from_root(根: Path, path: str) -> Response | None:
+    """把 URL 路径映射到指定根目录下的真实文件。找不到返回 None。"""
     if not path or path == "/":
         return None
 
@@ -240,7 +227,7 @@ def _serve_web_static(path: str) -> Response | None:
         return None
 
     try:
-        根 = WEB_STATIC_ROOT.resolve()
+        根 = 根.resolve()
         目标 = (根 / 相对).resolve()
     except (OSError, ValueError):
         return None
@@ -257,7 +244,7 @@ def _serve_web_static(path: str) -> Response | None:
         return Response.error(403, "不许访问这个路径")
 
     if not 目标.is_file():
-        return _serve_shell_dist(path)
+        return None
 
     后缀 = 目标.suffix.lower()
     类型 = mimetypes.guess_type(目标.name)[0] or ""
@@ -279,6 +266,21 @@ def _serve_web_static(path: str) -> Response | None:
         类型 = "application/octet-stream"
 
     return Response.file(目标, content_type=类型, close_conn=True)
+
+
+def _serve_web_static(path: str) -> Response | None:
+    """静态文件调度：新版前端目录优先，找不到回退旧前端目录。
+
+    回滚方式：删掉 `wda/web_next/`，旧界面立刻恢复。
+    """
+    shell = _serve_shell_dist(path)
+    if shell is not None:
+        return shell
+    for 根 in (WEB_NEXT_ROOT, WEB_STATIC_ROOT):
+        resp = _serve_from_root(根, path)
+        if resp is not None:
+            return resp
+    return None
 
 
 def _shell_dist_root() -> Path | None:
@@ -363,7 +365,7 @@ _AUTH_COOKIE = "agentteam_session"
 _AUTH_PUBLIC_PATHS = frozenset({
     "/", "/index.html", "/styles.css", "/app.js", "/avatar.svg",
     "/release.json", "/agentteam-ui.png", "/agentteam.png", "/agentteam.ico",
-    "/server-auth.js",
+    "/server-auth.js", "/health", "/ready",
 })
 
 
@@ -446,6 +448,11 @@ class ServerAuth:
         if secure:
             cookie += "; Secure"
         return Response.json({"ok": True}, headers=[("set-cookie", cookie)])
+
+
+def _agentbus_worker_path(scope: dict) -> bool:
+    return (scope.get('method', '').upper() == 'POST' and
+            scope.get('path', '').rstrip('/') in ('/api/agentbus/poll', '/api/agentbus/reply'))
 
 
 def request_trusted(scope: dict) -> tuple[bool, str]:
@@ -573,6 +580,21 @@ class WS:
 # ================================================================== 应用
 
 
+async def _agentbus_call(action: str, body: dict, *, owner: str = '', token: str = '') -> Response:
+    from . import agentbus
+
+    try:
+        result = await asyncio.to_thread(agentbus.worker if token else agentbus.host,
+                                         token or owner, action, body)
+    except PermissionError as exc:
+        return Response.error(401, str(exc))
+    except LookupError as exc:
+        return Response.error(404, str(exc))
+    except ValueError as exc:
+        return Response.error(400, str(exc))
+    return Response.json({'ok': True, **result}, headers=[('cache-control', 'no-store')])
+
+
 class MiniApp:
     """路由表驱动的极简 ASGI 应用。
 
@@ -635,7 +657,54 @@ class MiniApp:
         kind = scope.get("type", "")
         try:
             if kind == "http":
-                await self._http(scope, receive, send)
+                # 企业部署的日志/排障要能跨服务追一条请求。入口统一生成，
+                # 所有响应（包括 401/403/静态文件）都带同一个 X-Request-ID。
+                request_id = uuid.uuid4().hex
+                started = time.perf_counter()
+                method = (scope.get("method") or "GET").upper()
+                path = scope.get("path", "/")
+
+                async def send_with_id(message: dict) -> None:
+                    if message.get("type") == "http.response.start":
+                        headers = list(message.get("headers") or [])
+                        headers.append((b"x-request-id", request_id.encode("ascii")))
+                        headers.append((b"x-content-type-options", b"nosniff"))
+                        headers.append((b"x-frame-options", b"SAMEORIGIN"))
+                        headers.append((b"referrer-policy", b"no-referrer"))
+                        message = {**message, "headers": headers}
+                        log.info(
+                            "http %s %s -> %s %.0fms rid=%s",
+                            method, path, message.get("status", 0),
+                            (time.perf_counter() - started) * 1000, request_id,
+                        )
+                    await send(message)
+
+                scope["wda.request_id"] = request_id
+                enterprise_ctx = None
+                try:
+                    from . import enterprise as _enterprise
+
+                    if _enterprise.enabled() and not _agentbus_worker_path(scope):
+                        headers = _header_map(scope)
+                        authz = (headers.get("authorization") or "").strip()
+                        if authz.lower().startswith("bearer "):
+                            enterprise_ctx = _enterprise.resolve_key(authz.split(None, 1)[1])
+                            if enterprise_ctx is None:
+                                await Response.error(401, "API Key 无效或已停用").send(send_with_id)
+                                return
+                        else:
+                            enterprise_ctx = _enterprise.trusted_sso(headers)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("企业身份解析失败：%s", exc)
+
+                from .identity import request_identity
+
+                with request_identity(
+                    uid=(enterprise_ctx or {}).get("uid", ""),
+                    enterprise=enterprise_ctx,
+                ):
+                    await self._http(scope, receive, send_with_id,
+                                     enterprise_ctx=enterprise_ctx)
             elif kind == "websocket":
                 await self._websocket(scope, receive, send)
             elif kind == "lifespan":
@@ -658,7 +727,8 @@ class MiniApp:
                 await send({"type": "lifespan.shutdown.complete"})
                 return
 
-    async def _http(self, scope: dict, receive: Callable, send: Callable) -> None:
+    async def _http(self, scope: dict, receive: Callable, send: Callable,
+                    enterprise_ctx: dict | None = None) -> None:
         path = scope.get("path", "/")
         if len(path) > 1:
             path = path.rstrip("/") or "/"
@@ -671,7 +741,26 @@ class MiniApp:
             log.warning("拒绝可疑请求 %s %s：%s", method, path, why)
             await Response.error(403, f"拒绝访问：{why}").send(send)
             return
-        if self.auth is not None:
+        if _agentbus_worker_path(scope):
+            headers = _header_map(scope)
+            parts = headers.get('authorization', '').split()
+            if len(parts) != 2 or parts[0].lower() != 'bearer' or not parts[1].startswith('abt_'):
+                await Response.error(401, '需要智能体邀请凭据').send(send)
+                return
+            if scope.get('scheme') != 'https' and (ServerAuth.server_mode() or
+                    (scope.get('client') or ('',))[0] not in _LOCAL_HOSTNAMES):
+                await Response.error(403, '远程接入必须使用 HTTPS').send(send)
+                return
+            response = await _agentbus_call(path.rsplit('/', 1)[1], await _read_body(receive), token=parts[1])
+            await response.send(send)
+            return
+        if enterprise_ctx is not None:
+            from .enterprise import allowed as _enterprise_allowed
+
+            if not _enterprise_allowed(str(enterprise_ctx.get("role") or "viewer"), method, path):
+                await Response.error(403, "当前 API Key 没有这个操作的权限").send(send)
+                return
+        if self.auth is not None and enterprise_ctx is None:
             if method == "GET" and path == "/api/auth/status":
                 await Response.json({
                     "ok": True,
@@ -696,6 +785,29 @@ class MiniApp:
             if not public and not self.auth.authenticated(scope):
                 await Response.error(401, "请先登录").send(send)
                 return
+
+        if method == 'POST' and path == '/api/agentbus/host':
+            peer = (scope.get('client') or ('',))[0]
+            if enterprise_ctx is not None:
+                uid = enterprise_ctx.get('uid')
+                if not uid:
+                    await Response.error(401, '缺少已认证的企业身份').send(send)
+                    return
+                owner = 'enterprise:' + uid
+            elif self.auth is not None:
+                owner = 'server-operator'
+            elif peer in _LOCAL_HOSTNAMES and not ServerAuth.server_mode():
+                owner = 'desktop-operator'
+            else:
+                await Response.error(403, '远程主持人必须登录').send(send)
+                return
+            body = await _read_body(receive)
+            action = body.get('action')
+            if not isinstance(action, str):
+                await Response.error(400, '缺少操作名称').send(send)
+                return
+            await (await _agentbus_call(action, body, owner=owner)).send(send)
+            return
 
         raw_qs = scope.get("query_string") or b""
         query = parse_qs(raw_qs.decode("utf-8", "replace"), keep_blank_values=True)
@@ -824,7 +936,9 @@ async def _read_body(receive: Callable, limit: int = 256 * 1024) -> dict:
         chunk = msg.get("body") or b""
         chunks.append(chunk)
         total += len(chunk)
-        if not msg.get("more_body") or total > limit:
+        if total > limit:
+            return {}
+        if not msg.get("more_body"):
             break
     raw = b"".join(chunks)
     if not raw:
