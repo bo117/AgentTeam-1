@@ -2,13 +2,19 @@ import { createElement as h } from 'react'
 import teamLogoUrl from './assets/team-logo.png'
 
 export function TeamLogo({ size = 28, className }) {
-  return h('img', {
-    src: teamLogoUrl,
-    alt: 'AgentTeam 标志',
-    width: size,
-    height: size,
+  return h('span', {
+    role: 'img',
+    'aria-label': 'AgentTeam 标志',
     className,
-    draggable: false,
-    style: { display: 'inline-block', flexShrink: 0, objectFit: 'contain', background: '#fff', borderRadius: 4, verticalAlign: 'middle' },
+    style: {
+      display: 'inline-block',
+      flexShrink: 0,
+      width: size,
+      height: size,
+      verticalAlign: 'middle',
+      backgroundColor: 'currentColor',
+      mask: `url("${teamLogoUrl}") center / contain no-repeat`,
+      WebkitMask: `url("${teamLogoUrl}") center / contain no-repeat`,
+    },
   })
 }
