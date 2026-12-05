@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+# Local originals. The published branch only tracks 整合/.
+AgentTeam/
+DS-Bot/
+宣发资料/
+文档/
+打开界面.py
+_agentteam/*.rar
