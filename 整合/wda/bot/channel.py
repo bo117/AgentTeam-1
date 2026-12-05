@@ -26,7 +26,7 @@ _HIDDEN_PREFIXES = (
 )
 _OPEN_NAMES = frozenset({
     "engine-presets-list", "engine-presets-read", "engine-presets-default",
-    "preset-mine-save", "preset-mine-remove",
+    "preset-mine-save", "preset-mine-remove", "preset-builtin-toggle",
 })
 
 
